@@ -113,11 +113,40 @@ case "$dev" in ''|tun*|tap*|wg*|awg*|vpn*|ovpn*) echo 'Invalid or VPN route'; ex
             with lock:
                 job['rows'][c['id']]=r
                 job['done']+=1
+def analyze(rows):
+    from statistics import median
+    from collections import Counter
+    groups={}
+    for r in rows:
+        if r['protocol']!='COMMAND' and r['state']!='running':
+            groups.setdefault((r['source'],r['target'],r['protocol']),[]).append(r)
+    out=[]
+    for key, group in groups.items():
+        for r in group:
+            peers=[x for x in group if x['id']!=r['id'] and x['state']=='done']
+            flags=[]
+            if r['state']=='error': flags.append('SSH or execution error')
+            if r['state']=='unreached': flags.append('Destination not observed')
+            hs=r['hops']
+            last=None
+            for n,h in sorted(hs.items(),key=lambda x:int(x[0])):
+                vals=[float(v) for v in h['rtt'].split(', ') if re.fullmatch(r'[0-9]+(?:\.[0-9]+)?',v)]
+                if vals:
+                    rt=median(vals)
+                    if last and rt-last[1]>=50: flags.append(f'RTT jump: hop {last[0]} to {n}, +{rt-last[1]:.1f} ms')
+                    last=(n,rt)
+                votes=Counter(tuple(sorted(x['hops'][n]['ip'].split(', '))) for x in peers if n in x['hops'] and x['hops'][n]['ip']!='*')
+                if votes and h['ip']!='*':
+                    common,count=votes.most_common(1)[0]
+                    if count>=3 and count>sum(votes.values())/2 and tuple(sorted(h['ip'].split(', ')))!=common: flags.append(f'Route differs at hop {n}')
+            out.append(dict(name=r['name'],vpn=r['vpn'],source=key[0],target=key[1],protocol=key[2],peers=len(peers),silent=sum(h['ip']=='*' for h in hs.values()),flags=flags))
+    return out
+
 HTML="""<!doctype html><meta charset=utf-8><title>VPN Tracer</title><style>
 body{background:#101827;color:#e2e8f0;font:14px Arial;padding:20px}section{background:#172235;padding:16px;margin:12px 0;border-radius:10px}input,select,textarea,button{background:#26364d;color:white;padding:9px;border:1px solid #475569;border-radius:5px;margin:4px}button{cursor:pointer;background:#0369a1}table{border-collapse:collapse;width:100%}td,th{padding:9px;border-bottom:1px solid #334155;white-space:nowrap;text-align:left}small{color:#94a3b8}.scroll{overflow:auto;max-height:500px}.warn{color:#fbbf24}.done{color:#34d399}.error{color:#f87171}pre{white-space:pre-wrap}
 </style><h1>VPN TRACER</h1><section>Forwarding IP <textarea id=sources placeholder="IP, IP"></textarea><button onclick="load()">Refresh</button><button onclick="choose(true)">All</button><button onclick="choose(false)">None</button><div class=scroll><table id=clients></table></div></section><section>
 SSH user <input id=username value=admin> Password <input id=password type=password autocomplete=off> SSH port <input id=ssh_port type=number value=22><br>
-Target <input id=target> Protocol <select id=protocol><option>UDP</option><option>ICMP</option><option>TCP</option>__COMMAND__</select> Port <input id=target_port type=number value=443> Hops <input id=max_hops type=number value=20> Probes <input id=probes type=number value=1> Wait <input id=wait type=number value=1><br><textarea id=command placeholder="SSH command (COMMAND mode)"></textarea><button id=start onclick="start()">Run</button><span id=msg></span></section><section><h2>Live routes</h2><div class=scroll><table id=results></table></div><pre id=detail></pre></section><section><h2>History</h2><button onclick="historyLoad()">Refresh history</button><div class=scroll><table id=history></table></div></section>
+Target <input id=target> Protocol <select id=protocol><option>UDP</option><option>ICMP</option><option>TCP</option>__COMMAND__</select> Port <input id=target_port type=number value=443> Hops <input id=max_hops type=number value=20> Probes <input id=probes type=number value=1> Wait <input id=wait type=number value=1><br><textarea id=command placeholder="SSH command (COMMAND mode)"></textarea><button id=start onclick="start()">Run</button><span id=msg></span></section><section><h2>Automatic analysis</h2><p>Differences are not proof of DPI. Silent hops are not packet loss.</p><div class=scroll><table id=analysis></table></div><h2>Live routes</h2><div class=scroll><table id=results></table></div><pre id=detail></pre></section><section><h2>History</h2><button onclick="historyLoad()">Refresh history</button><div class=scroll><table id=history></table></div></section>
 <script>
 const $=id=>document.getElementById(id), esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let list=[],shown=[],old=[];
@@ -128,7 +157,7 @@ function choose(v){document.querySelectorAll('#clients input').forEach(x=>x.chec
 async function start(){try{let d={ids:[...document.querySelectorAll('#clients input:checked')].map(x=>list[x.dataset.i].id),sources:sources()};for(let k of ['username','password','ssh_port','target','protocol','target_port','max_hops','probes','wait','command'])d[k]=$(k).value;if(d.protocol==='COMMAND'&&!confirm('Execute on '+d.ids.length+' routers?'))return;await api('/start',d);await poll()}catch(e){$('msg').textContent=e.message}}
 function render(rows){shown=rows;let max=Math.max(0,...rows.flatMap(r=>Object.keys(r.hops).map(Number))), common={};for(let i=1;i<=max;i++){let counts={};for(let r of rows){let h=r.hops[i]?.ip;if(h&&h!=='*')counts[h]=(counts[h]||0)+1}let sorted=Object.entries(counts).sort((a,b)=>b[1]-a[1]);if(sorted[0]?.[1]>=2&&sorted[0][1]>(sorted[1]?.[1]||0))common[i]=sorted[0][0]}$('results').innerHTML='<tr><th>User</th><th>VPN IP</th><th>Source</th><th>Status</th>'+Array.from({length:max},(_,i)=>'<th>Hop '+(i+1)+'</th>').join('')+'<th>Output</th></tr>'+rows.map((r,j)=>'<tr><td>'+esc(r.name)+'</td><td>'+esc(r.vpn)+'</td><td>'+esc(r.source)+'</td><td class='+esc(r.state)+'>'+esc(r.state)+'</td>'+Array.from({length:max},(_,k)=>{let h=r.hops[k+1],v=h?.ip||'—';return '<td class="'+(common[k+1]&&v!=='*'&&v!=='—'&&v!==common[k+1]?'warn':'')+'">'+esc(v)+'<br><small>'+esc(h?.rtt||'')+'</small></td>'}).join('')+'<td><button onclick="detail('+j+')">Open</button></td></tr>').join('')}
 function detail(i){$('detail').textContent=shown[i].error+'\\n'+shown[i].output}
-async function poll(){try{let j=await api('/job');$('start').disabled=j.done<j.total;$('msg').textContent=j.done+'/'+j.total;render(Object.values(j.rows))}catch(e){$('msg').textContent=e.message}}
+async function poll(){try{let j=await api('/job');$('start').disabled=j.done<j.total;$('msg').textContent=j.done+'/'+j.total;render(Object.values(j.rows));$('analysis').innerHTML='<tr><th>User</th><th>VPN IP</th><th>Source</th><th>Peers</th><th>Silent hops</th><th>Observations</th></tr>'+j.analysis.map(r=>'<tr><td>'+esc(r.name)+'</td><td>'+esc(r.vpn)+'</td><td>'+esc(r.source)+'</td><td>'+r.peers+'</td><td>'+r.silent+'</td><td>'+esc(r.flags.join('; ')||'No flagged observations')+'</td></tr>').join('')}catch(e){$('msg').textContent=e.message}}
 async function historyLoad(){try{old=await api('/history');$('history').innerHTML=old.map((r,i)=>'<tr><td>'+esc(r.created)+'</td><td>'+esc(r.name)+'</td><td>'+esc(r.vpn)+'</td><td>'+esc(r.target)+'</td><td>'+esc(r.state)+'</td><td><button onclick="showOld('+i+')">Open</button></td></tr>').join('')}catch(e){$('msg').textContent=e.message}}
 function showOld(i){$('detail').textContent=old[i].error+'\\n'+old[i].output;$('detail').scrollIntoView()}
 load();poll();historyLoad();setInterval(poll,1000);
@@ -148,6 +177,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path=='/clients': self.send(clients())
             elif self.path=='/job':
                 with lock: snapshot=json.loads(json.dumps(job))
+                snapshot['analysis']=analyze(list(snapshot['rows'].values()))
                 self.send(snapshot)
             elif self.path=='/history':
                 with sqlite3.connect(base/'history.db') as db:

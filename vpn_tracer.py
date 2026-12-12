@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+import argparse, base64, csv, hmac, ipaddress, json, os, re, secrets, shlex, sqlite3, subprocess, threading, time, selectors
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+p=argparse.ArgumentParser()
+p.add_argument('--bind',default='127.0.0.1')
+p.add_argument('--port',type=int,default=8085)
+p.add_argument('--status',default='/var/log/openvpn/status.log')
+p.add_argument('--workers',type=int,default=20)
+p.add_argument('--trust-new-hosts',action='store_true')
+p.add_argument('--enable-commands',action='store_true')
+a=p.parse_args()
+os.umask(0o077)
+base=Path(__file__).resolve().parent
+password=secrets.token_urlsafe(18)
+token=secrets.token_urlsafe(32)
+lock=threading.Lock()
+job={'rows':{},'total':0,'done':0}
+pool=ThreadPoolExecutor(max_workers=a.workers)
+def ip(s): return str(ipaddress.IPv4Address(s))
+def clients():
+    rows=[]; routes={}; header=[]; mode=''
+    lines=Path(a.status).read_text().strip().splitlines()
+    if not lines or lines[-1]!='END': raise ValueError('Incomplete status file')
+    for line in lines:
+        r=line.split('\t') if '\t' in line else next(csv.reader([line]))
+        if not r: continue
+        if r[:2]==['HEADER','CLIENT_LIST']: header=r[2:]
+        elif r[0]=='CLIENT_LIST': rows.append(dict(zip(header,r[1:])))
+        elif r[0]=='Common Name': header=r; mode='legacy'
+        elif r[0]=='ROUTING TABLE': mode='routes'
+        elif r[0] in ('GLOBAL STATS','END'): mode=''
+        elif mode=='legacy': rows.append(dict(zip(header,r)))
+        elif mode=='routes' and len(r)>=3:
+            try: routes.setdefault((r[1],r[2]),set()).add(ip(r[0]))
+            except ValueError: pass
+    out=[]
+    for r in rows:
+        cn=r.get('Common Name',''); real=r.get('Real Address','')
+        try: source=ip(real.rsplit(':',1)[0])
+        except ValueError: continue
+        try: vpn=ip(r.get('Virtual Address',''))
+        except ValueError:
+            v=routes.get((cn,real),set()); vpn=next(iter(v)) if len(v)==1 else ''
+        name=r.get('Username') or cn
+        if name=='UNDEF': name=cn
+        if vpn: out.append(dict(id=cn+'|'+real+'|'+vpn,name=name,vpn=vpn,source=source))
+    return out
+def hops(s):
+    out={}
+    for line in s.splitlines():
+        m=re.match(r'^\s*(\d+)\s+(.+)',line)
+        if m:
+            ips=re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b',m[2])
+            out[m[1]]={'ip':', '.join(dict.fromkeys(ips)) or '*','rtt':', '.join(re.findall(r'([\d.]+)\s*ms',m[2]))}
+    return out
+def run(c,d):
+    r=dict(c,target=d['target'],protocol=d['protocol'],output='',hops={},state='running',error='')
+    def publish():
+        with lock: job['rows'][c['id']]=json.loads(json.dumps(r))
+    publish()
+    proc=None
+    try:
+        target=d['target']; proto=d['protocol']
+        if proto=='COMMAND': command=d['command']
+        else:
+            flags={'ICMP':'-I','UDP':'','TCP':'-T'}[proto]
+            trace=f"traceroute {flags} -n -m {d['max_hops']} -q {d['probes']} -w {d['wait']}"
+            if proto!='ICMP': trace+=f" -p {d['target_port']}"
+            command=f"""route=$(ip route get {target}) || exit 20
+printf 'ROUTE: %s\\n' "$route"
+dev=$(printf '%s\\n' "$route" | awk '{{for(i=1;i<NF;i++) if($i=="dev") {{print $(i+1);exit}}}}')
+case "$dev" in ''|tun*|tap*|wg*|awg*|vpn*|ovpn*) echo 'Invalid or VPN route'; exit 21;; esac
+"""
+            if proto=='TCP': command+="traceroute --help 2>&1 | grep -q -- '-T' || { echo 'TCP traceroute unsupported'; exit 22; }\n"
+            command+=trace+' -i "$dev" '+target
+        env=os.environ.copy(); env['SSHPASS']=d['password']
+        cmd=['sshpass','-e','ssh','-T','-o','LogLevel=ERROR','-o','ConnectTimeout=10','-o','ServerAliveInterval=5','-o','ServerAliveCountMax=2','-o','NumberOfPasswordPrompts=1','-o','PubkeyAuthentication=no','-o','PreferredAuthentications=password,keyboard-interactive','-o','StrictHostKeyChecking='+('accept-new' if a.trust_new_hosts else 'yes'),'-o','UserKnownHostsFile='+str(base/'known_hosts'),'-p',str(d['ssh_port']),'-l',d['username'],c['vpn'],command]
+        print('[SSH]',c['name'],c['vpn'],flush=True)
+        proc=subprocess.Popen(cmd,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
+        deadline=time.monotonic()+max(120,d['max_hops']*d['probes']*d['wait']+30)
+        with selectors.DefaultSelector() as sel:
+            sel.register(proc.stdout,selectors.EVENT_READ)
+            buf=b''
+            while True:
+                if time.monotonic()>deadline: raise TimeoutError('SSH timeout')
+                if not sel.select(.25): continue
+                chunk=os.read(proc.stdout.fileno(),4096)
+                if not chunk: break
+                buf+=chunk
+                if len(buf)>1048576: raise ValueError('Output limit')
+                print('['+c['vpn']+']',chunk.decode(errors='replace'),end='',flush=True)
+                r['output']=buf.decode(errors='replace')
+                if proto!='COMMAND': r['hops']=hops(r['output'])
+                publish()
+        rc=proc.wait(timeout=5)
+        if rc: raise RuntimeError('Exit code '+str(rc))
+        r['state']='done' if proto=='COMMAND' or any(target in h['ip'].split(', ') for h in r['hops'].values()) else 'unreached'
+    except Exception as e: r['error']=str(e); r['state']='error'
+    finally:
+        if proc and proc.poll() is None:
+            import signal
+            try: os.killpg(proc.pid,signal.SIGKILL)
+            except ProcessLookupError: pass
+            proc.wait()
+        try:
+            with sqlite3.connect(base/'history.db',timeout=20) as db:
+                db.execute('CREATE TABLE IF NOT EXISTS runs (created TEXT DEFAULT CURRENT_TIMESTAMP, data TEXT)')
+                db.execute('INSERT INTO runs(data) VALUES (?)',(json.dumps(r),))
+        finally:
+            with lock:
+                job['rows'][c['id']]=r
+                job['done']+=1
+HTML="""<!doctype html><meta charset=utf-8><title>VPN Tracer</title><style>
+body{background:#101827;color:#e2e8f0;font:14px Arial;padding:20px}section{background:#172235;padding:16px;margin:12px 0;border-radius:10px}input,select,textarea,button{background:#26364d;color:white;padding:9px;border:1px solid #475569;border-radius:5px;margin:4px}button{cursor:pointer;background:#0369a1}table{border-collapse:collapse;width:100%}td,th{padding:9px;border-bottom:1px solid #334155;white-space:nowrap;text-align:left}small{color:#94a3b8}.scroll{overflow:auto;max-height:500px}.warn{color:#fbbf24}.done{color:#34d399}.error{color:#f87171}pre{white-space:pre-wrap}
+</style><h1>VPN TRACER</h1><section>Forwarding IP <textarea id=sources placeholder="IP, IP"></textarea><button onclick="load()">Refresh</button><button onclick="choose(true)">All</button><button onclick="choose(false)">None</button><div class=scroll><table id=clients></table></div></section><section>
+SSH user <input id=username value=admin> Password <input id=password type=password autocomplete=off> SSH port <input id=ssh_port type=number value=22><br>
+Target <input id=target> Protocol <select id=protocol><option>UDP</option><option>ICMP</option><option>TCP</option>__COMMAND__</select> Port <input id=target_port type=number value=443> Hops <input id=max_hops type=number value=20> Probes <input id=probes type=number value=1> Wait <input id=wait type=number value=1><br><textarea id=command placeholder="SSH command (COMMAND mode)"></textarea><button id=start onclick="start()">Run</button><span id=msg></span></section><section><h2>Live routes</h2><div class=scroll><table id=results></table></div><pre id=detail></pre></section><section><h2>History</h2><button onclick="historyLoad()">Refresh history</button><div class=scroll><table id=history></table></div></section>
+<script>
+const $=id=>document.getElementById(id), esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let list=[],shown=[],old=[];
+async function api(path,data){let o={headers:{'X-Token':'__TOKEN__'},cache:'no-store'};if(data!==undefined){o.method='POST';o.headers['Content-Type']='application/json';o.body=JSON.stringify(data)}let r=await fetch(path,o),v=await r.json();if(!r.ok)throw Error(v.error);return v}
+function sources(){return $('sources').value.split(/[\\s,;]+/).filter(Boolean)}
+async function load(){try{list=(await api('/clients')).filter(c=>!sources().length||sources().includes(c.source));$('clients').innerHTML='<tr><th>Select</th><th>User</th><th>VPN IP</th><th>Forwarding IP</th></tr>'+list.map((c,i)=>'<tr><td><input type=checkbox checked data-i='+i+'></td><td>'+esc(c.name)+'</td><td>'+esc(c.vpn)+'</td><td>'+esc(c.source)+'</td></tr>').join('')}catch(e){$('msg').textContent=e.message}}
+function choose(v){document.querySelectorAll('#clients input').forEach(x=>x.checked=v)}
+async function start(){try{let d={ids:[...document.querySelectorAll('#clients input:checked')].map(x=>list[x.dataset.i].id),sources:sources()};for(let k of ['username','password','ssh_port','target','protocol','target_port','max_hops','probes','wait','command'])d[k]=$(k).value;if(d.protocol==='COMMAND'&&!confirm('Execute on '+d.ids.length+' routers?'))return;await api('/start',d);await poll()}catch(e){$('msg').textContent=e.message}}
+function render(rows){shown=rows;let max=Math.max(0,...rows.flatMap(r=>Object.keys(r.hops).map(Number))), common={};for(let i=1;i<=max;i++){let counts={};for(let r of rows){let h=r.hops[i]?.ip;if(h&&h!=='*')counts[h]=(counts[h]||0)+1}let sorted=Object.entries(counts).sort((a,b)=>b[1]-a[1]);if(sorted[0]?.[1]>=2&&sorted[0][1]>(sorted[1]?.[1]||0))common[i]=sorted[0][0]}$('results').innerHTML='<tr><th>User</th><th>VPN IP</th><th>Source</th><th>Status</th>'+Array.from({length:max},(_,i)=>'<th>Hop '+(i+1)+'</th>').join('')+'<th>Output</th></tr>'+rows.map((r,j)=>'<tr><td>'+esc(r.name)+'</td><td>'+esc(r.vpn)+'</td><td>'+esc(r.source)+'</td><td class='+esc(r.state)+'>'+esc(r.state)+'</td>'+Array.from({length:max},(_,k)=>{let h=r.hops[k+1],v=h?.ip||'—';return '<td class="'+(common[k+1]&&v!=='*'&&v!=='—'&&v!==common[k+1]?'warn':'')+'">'+esc(v)+'<br><small>'+esc(h?.rtt||'')+'</small></td>'}).join('')+'<td><button onclick="detail('+j+')">Open</button></td></tr>').join('')}
+function detail(i){$('detail').textContent=shown[i].error+'\\n'+shown[i].output}
+async function poll(){try{let j=await api('/job');$('start').disabled=j.done<j.total;$('msg').textContent=j.done+'/'+j.total;render(Object.values(j.rows))}catch(e){$('msg').textContent=e.message}}
+async function historyLoad(){try{old=await api('/history');$('history').innerHTML=old.map((r,i)=>'<tr><td>'+esc(r.created)+'</td><td>'+esc(r.name)+'</td><td>'+esc(r.vpn)+'</td><td>'+esc(r.target)+'</td><td>'+esc(r.state)+'</td><td><button onclick="showOld('+i+')">Open</button></td></tr>').join('')}catch(e){$('msg').textContent=e.message}}
+function showOld(i){$('detail').textContent=old[i].error+'\\n'+old[i].output;$('detail').scrollIntoView()}
+load();poll();historyLoad();setInterval(poll,1000);
+</script>"""
+class Handler(BaseHTTPRequestHandler):
+    def send(self,v,status=200,html=False):
+        b=(v if html else json.dumps(v)).encode()
+        self.send_response(status); self.send_header('Content-Type','text/html; charset=utf-8' if html else 'application/json'); self.send_header('Cache-Control','no-store'); self.send_header('X-Frame-Options','DENY'); self.send_header('Content-Length',str(len(b))); self.end_headers(); self.wfile.write(b)
+    def auth(self):
+        expected='Basic '+base64.b64encode(('admin:'+password).encode()).decode()
+        if hmac.compare_digest(expected,self.headers.get('Authorization','')): return True
+        self.send_response(401); self.send_header('WWW-Authenticate','Basic realm="VPN Tracer"'); self.end_headers(); return False
+    def do_GET(self):
+        if not self.auth(): return
+        try:
+            if self.path=='/': self.send(HTML.replace('__TOKEN__',token).replace('__COMMAND__','<option>COMMAND</option>' if a.enable_commands else ''),html=True)
+            elif self.path=='/clients': self.send(clients())
+            elif self.path=='/job':
+                with lock: snapshot=json.loads(json.dumps(job))
+                self.send(snapshot)
+            elif self.path=='/history':
+                with sqlite3.connect(base/'history.db') as db:
+                    db.execute('CREATE TABLE IF NOT EXISTS runs (created TEXT DEFAULT CURRENT_TIMESTAMP, data TEXT)')
+                    self.send([dict(json.loads(v),created=t) for t,v in db.execute('SELECT created,data FROM runs ORDER BY rowid DESC LIMIT 200')])
+            else: self.send({'error':'Not found'},404)
+        except Exception as e: self.send({'error':str(e)},400)
+    def do_POST(self):
+        if not self.auth(): return
+        if self.path!='/start' or not hmac.compare_digest(token,self.headers.get('X-Token','')): self.send({'error':'Forbidden'},403); return
+        try:
+            n=int(self.headers.get('Content-Length',0))
+            if not 0<n<=262144: raise ValueError('Invalid request size')
+            d=json.loads(self.rfile.read(n))
+            if d['protocol'] not in ('UDP','ICMP','TCP','COMMAND'): raise ValueError('Invalid protocol')
+            if d['protocol']=='COMMAND':
+                if not a.enable_commands or not d['command'].strip(): raise ValueError('Commands disabled or empty')
+                d['target']='-'
+            else: d['target']=ip(d['target'])
+            for k,limit in [('ssh_port',65535),('target_port',65535),('max_hops',64),('probes',5),('wait',5)]:
+                d[k]=int(d[k])
+                if not 1<=d[k]<=limit: raise ValueError(k)
+            sources={ip(x) for x in d['sources']}
+            chosen=[c for c in clients() if c['id'] in d['ids'] and (not sources or c['source'] in sources)]
+            if not 0<len(chosen)<=1000: raise ValueError('Select 1-1000 clients')
+            with lock:
+                if job['done']<job['total']: raise ValueError('Job running')
+                job.update(rows={},done=0,total=len(chosen))
+            for c in chosen: pool.submit(run,c,d)
+            self.send({'ok':True})
+        except Exception as e: self.send({'error':str(e)},400)
+    def log_message(self,fmt,*args):
+        if 'GET /job' not in fmt%args: super().log_message(fmt,*args)
+if __name__=='__main__':
+    server=ThreadingHTTPServer((a.bind,a.port),Handler)
+    print(f'URL: http://{a.bind}:{a.port}\\nUsername: admin\\nPassword: {password}',flush=True)
+    try: server.serve_forever()
+    except KeyboardInterrupt: pass
+    finally: server.server_close(); pool.shutdown(wait=True)

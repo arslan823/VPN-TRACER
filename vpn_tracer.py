@@ -212,6 +212,14 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e: self.send({'error':str(e)},400)
     def log_message(self,fmt,*args):
         if 'GET /job' not in fmt%args: super().log_message(fmt,*args)
+class TLSServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        import sys
+        exc=sys.exc_info()[1]
+        if isinstance(exc, (ssl.SSLError, ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
 def tls_context():
     directory=base/'tls'
     directory.mkdir(mode=0o700,exist_ok=True)
@@ -236,7 +244,7 @@ def tls_context():
 
 if __name__=='__main__':
     ctx=tls_context()
-    server=ThreadingHTTPServer((a.bind,a.port),Handler)
+    server=TLSServer((a.bind,a.port),Handler)
     server.socket=ctx.wrap_socket(server.socket,server_side=True,do_handshake_on_connect=False)
     print(f'URL: https://{a.bind}:{a.port}\\nUsername: admin\\nPassword: {password}',flush=True)
     try: server.serve_forever()

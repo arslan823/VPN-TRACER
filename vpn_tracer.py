@@ -150,6 +150,28 @@ def topology(rows):
         return {k:median(v) if (v:=[x[k] for x in items if isinstance(x.get(k),(int,float))]) else None for k in ('avg','jitter','loss')}
     return {'edges':[dict(protocol=k[0],source=k[1],target=k[2],gap=k[3],count=len(v),**stats(v)) for k,v in sorted(edges.items(),key=lambda x:-len(x[1]))], 'groups':[dict(source=k[0],protocol=k[1],route=k[2],count=v) for k,v in groups.most_common()], 'members':{k:list(v.values()) for k,v in members.items()}, 'forwarding':[dict(source=k[0],target=k[1],count=len(v),**stats(v)) for k,v in forwarding.items()]}
 
+def uplink(r):
+    routes={k:v.get('hops',{}) for k,v in r.get('tests',{}).items() if k in ('ICMP','UDP','TCP')} or {'trace':r.get('hops',{})}
+    markers={'10.168.255.162':'Uplink A (.162)','10.168.255.130':'Uplink B (.130)'}
+    found={markers[x.strip()] for hs in routes.values() for h in hs.values() for x in h.get('ip','').split(',') if x.strip() in markers}
+    return next(iter(found)) if len(found)==1 else 'Mixed' if found else 'Unknown'
+
+def uplink_history(db,r):
+    current=uplink(r)
+    r['uplink']=current
+    r['previous_uplink']=None
+    r['uplink_change']='Unknown' if current in ('Unknown','Mixed') else 'First observation'
+    if current in ('Unknown','Mixed'): return
+    for (raw,) in db.execute('SELECT data FROM tracer_runs_v2 ORDER BY rowid DESC'):
+        try: old=json.loads(raw)
+        except (ValueError,TypeError): continue
+        if (old.get('name'),old.get('vpn'),old.get('target'))!=(r.get('name'),r.get('vpn'),r.get('target')): continue
+        previous=old.get('uplink') or uplink(old)
+        if previous in ('Unknown','Mixed'): continue
+        r['previous_uplink']=previous
+        r['uplink_change']='Changed' if previous!=current else 'Unchanged'
+        break
+
 def run(c,d):
     r=dict(c,target=d['target'],protocol=d['protocol'],max_hops=d['max_hops'],output='',hops={},state='running',error='')
     def publish():
@@ -204,6 +226,8 @@ case "$dev" in ''|tun*|tap*|wg*|awg*|vpn*|ovpn*) echo 'Invalid or VPN route'; ex
         try:
             with sqlite3.connect(base/'history.db',timeout=20) as db:
                 db.execute('CREATE TABLE IF NOT EXISTS tracer_runs_v2 (created TEXT DEFAULT CURRENT_TIMESTAMP, data TEXT)')
+                db.execute('BEGIN IMMEDIATE')
+                uplink_history(db,r)
                 db.execute('INSERT INTO tracer_runs_v2(data) VALUES (?)',(json.dumps(r),))
         except sqlite3.Error as e:
             print(f'History write failed: {e}',flush=True)
@@ -255,7 +279,7 @@ function selectTests(v){document.querySelectorAll('[name=test]').forEach(x=>x.ch
 function count(){$('clientCount').textContent='('+document.querySelectorAll('#clients input:checked').length+' / '+list.length+')'}
 function choose(v){document.querySelectorAll('#clients input').forEach(x=>x.checked=v);count()}
 async function start(){try{let d={ids:[...document.querySelectorAll('#clients input:checked')].map(x=>list[x.dataset.i].id),sources:sources()};for(let k of ['username','password','ssh_port','target','protocol','target_port','max_hops','probes','wait','ping_count','command'])d[k]=$(k).value;d.tests=[...document.querySelectorAll('[name=test]:checked')].map(x=>x.value);if(d.protocol==='FULL'&&!d.tests.length)throw Error('Select at least one test');if(d.protocol==='COMMAND'&&!confirm('Execute on '+d.ids.length+' routers?'))return;await api('/start',d);tab('resultsPane');await poll()}catch(e){$('msg').textContent=e.message}}
-function render(rows){shown=rows;let max=Math.max(0,...rows.flatMap(r=>Object.keys(r.hops).map(Number))), common={};for(let i=1;i<=max;i++){let counts={};for(let r of rows){let h=r.hops[i]?.ip;if(h&&h!=='*')counts[h]=(counts[h]||0)+1}let sorted=Object.entries(counts).sort((a,b)=>b[1]-a[1]);if(sorted[0]?.[1]>=2&&sorted[0][1]>(sorted[1]?.[1]||0))common[i]=sorted[0][0]}$('results').innerHTML='<tr><th>User</th><th>VPN IP</th><th>Source</th><th>Status</th>'+Array.from({length:max},(_,i)=>'<th>Hop '+(i+1)+'</th>').join('')+'<th>Output</th></tr>'+rows.map((r,j)=>'<tr><td>'+esc(r.name)+'</td><td>'+esc(r.vpn)+'</td><td>'+esc(r.source)+'</td><td class='+esc(r.state)+'>'+esc(r.state)+'</td>'+Array.from({length:max},(_,k)=>{let h=r.hops[k+1],v=h?.ip||'—';return '<td class="'+(common[k+1]&&v!=='*'&&v!=='—'&&v!==common[k+1]?'warn':'')+'">'+esc(v)+'<br><small>'+esc(h?.rtt||'')+'</small></td>'}).join('')+'<td><button onclick="detail('+j+')">Open</button></td></tr>').join('')}
+function render(rows){shown=rows;let max=Math.max(0,...rows.flatMap(r=>Object.keys(r.hops).map(Number))), common={};for(let i=1;i<=max;i++){let counts={};for(let r of rows){let h=r.hops[i]?.ip;if(h&&h!=='*')counts[h]=(counts[h]||0)+1}let sorted=Object.entries(counts).sort((a,b)=>b[1]-a[1]);if(sorted[0]?.[1]>=2&&sorted[0][1]>(sorted[1]?.[1]||0))common[i]=sorted[0][0]}$('results').innerHTML='<tr><th>User</th><th>Uplink</th><th>Previous uplink</th><th>Route change</th><th>VPN IP</th><th>Source</th><th>Status</th>'+Array.from({length:max},(_,i)=>'<th>Hop '+(i+1)+'</th>').join('')+'<th>Output</th></tr>'+rows.map((r,j)=>'<tr><td>'+esc(r.name)+'</td><td>'+esc(r.uplink||'Pending')+'</td><td>'+esc(r.previous_uplink||'—')+'</td><td class="'+(r.uplink_change==='Changed'?'warn':'')+'">'+esc(r.uplink_change||'—')+'</td><td>'+esc(r.vpn)+'</td><td>'+esc(r.source)+'</td><td class='+esc(r.state)+'>'+esc(r.state)+'</td>'+Array.from({length:max},(_,k)=>{let h=r.hops[k+1],v=h?.ip||'—';return '<td class="'+(common[k+1]&&v!=='*'&&v!=='—'&&v!==common[k+1]?'warn':'')+'">'+esc(v)+'<br><small>'+esc(h?.rtt||'')+'</small></td>'}).join('')+'<td><button onclick="detail('+j+')">Open</button></td></tr>').join('')}
 async function exportJSON(){let r=await api('/export');let u=URL.createObjectURL(new Blob([JSON.stringify(r,null,2)],{type:'application/json'}));let a=document.createElement('a');a.href=u;a.download='vpn-tracer.json';a.click();URL.revokeObjectURL(u)}
 function metrics(j){$('metrics').innerHTML='<tr><th>User</th><th>Forwarder</th><th>RTT avg</th><th>P95</th><th>Jitter</th><th>Loss %</th><th>TTL</th><th>ICMP</th><th>UDP</th><th>TCP</th><th>Connect</th><th>TLS</th></tr>'+Object.values(j.rows).filter(r=>r.tests).map(r=>{let t=r.tests,p=t.PING||{},fmt=x=>typeof x==='number'?x.toFixed(2):'—',trace=k=>t[k]?.reached?'reached':t[k]?.status==='ok'?'not observed within '+(t[k].hop_limit||'trace'):t[k]?.status||'—';return '<tr>'+[r.name,r.source,fmt(p.avg),fmt(p.p95),fmt(p.jitter),fmt(p.loss),(p.ttl||[]).join(', '),trace('ICMP'),trace('UDP'),trace('TCP'),t.CONNECT?.status,t.TLS?.status].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>'}).join('');topoData=j.topology||{};renderTopology()}
 function tab(id){document.querySelectorAll(".pane").forEach(x=>x.hidden=x.id!==id);document.querySelectorAll("nav button").forEach((x,i)=>x.classList.toggle("active",["setupPane","resultsPane","topologyPane","historyPane"][i]===id))}
@@ -286,7 +310,7 @@ function drawGraph(edges,groups){
 function redrawGraph(){graphKey='';renderTopology()}
 function renderTopology(){let p=$('topoFilter').value,filter=x=>p==='ALL'||x.protocol===p,table=(id,headers,rows)=>{$(id).innerHTML='<tr>'+headers.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+esc(x)+'</td>').join('')+'</tr>').join('')};drawGraph((topoData.edges||[]).filter(filter),(topoData.groups||[]).filter(filter));table('topology',['Protocol','From','To','Traces'],(topoData.edges||[]).filter(filter).map(x=>[x.protocol,x.source,x.target,x.count]));table('forwardStats',['Forwarder','Target','Measurements','Median RTT','Median jitter','Median loss'],(topoData.forwarding||[]).map(x=>[x.source,x.target,x.count,...['avg','jitter','loss'].map(k=>x[k]==null?'—':x[k].toFixed(2))]));table('routeGroups',['Forwarder','Protocol','Observed route','Traces'],(topoData.groups||[]).filter(filter).map(x=>[x.source,x.protocol,x.route.join(' → '),x.count]))}
 async function poll(){try{let j=await api('/job');$('start').disabled=j.done<j.total;$('msg').textContent=j.done+'/'+j.total;render(Object.values(j.rows));metrics(j);if(j.done!==lastDone){lastDone=j.done;historyLoad()}$('analysis').innerHTML='<tr><th>User</th><th>VPN IP</th><th>Source</th><th>Peers</th><th>Silent hops</th><th>Observations</th></tr>'+j.analysis.map(r=>'<tr><td>'+esc(r.name)+'</td><td>'+esc(r.vpn)+'</td><td>'+esc(r.source)+'</td><td>'+r.peers+'</td><td>'+r.silent+'</td><td>'+esc(r.flags.join('; ')||'No flagged observations')+'</td></tr>').join('')}catch(e){$('msg').textContent=e.message}}
-async function historyLoad(){try{old=await api('/history');$('history').innerHTML='<tr><th>Date</th><th>User</th><th>VPN IP</th><th>Target</th><th>Status</th><th>Output</th></tr>'+ (old.length?old.map((r,i)=>'<tr><td>'+esc(r.created)+'</td><td>'+esc(r.name)+'</td><td>'+esc(r.vpn)+'</td><td>'+esc(r.target)+'</td><td>'+esc(r.state)+'</td><td><button onclick="showOld('+i+')">Open</button></td></tr>').join(''):'<tr><td colspan=6>No saved results</td></tr>')}catch(e){$('history').textContent='History error: '+e.message}}
+async function historyLoad(){try{old=await api('/history');$('history').innerHTML='<tr><th>Date</th><th>User</th><th>Uplink</th><th>Previous uplink</th><th>Route change</th><th>VPN IP</th><th>Target</th><th>Status</th><th>Output</th></tr>'+ (old.length?old.map((r,i)=>'<tr><td>'+esc(r.created)+'</td><td>'+esc(r.name)+'</td><td>'+esc(r.uplink)+'</td><td>'+esc(r.previous_uplink||'—')+'</td><td class="'+(r.uplink_change==='Changed'?'warn':'')+'">'+esc(r.uplink_change||'—')+'</td><td>'+esc(r.vpn)+'</td><td>'+esc(r.target)+'</td><td>'+esc(r.state)+'</td><td><button onclick="showOld('+i+')">Open</button></td></tr>').join(''):'<tr><td colspan=9>No saved results</td></tr>')}catch(e){$('history').textContent='History error: '+e.message}}
 function showOld(i){$('detail').textContent=old[i].error+'\\n'+old[i].output;$('outputDialog').showModal()}
 tab('setupPane');mode();load();poll();historyLoad();setInterval(poll,1000);
 </script>"""
@@ -322,6 +346,8 @@ class Handler(BaseHTTPRequestHandler):
                         for t,v in db.execute('SELECT created,data FROM runs ORDER BY rowid DESC'+(' LIMIT 200' if self.path=='/history' else '')):
                             try: rows.append(dict(json.loads(v),created=t))
                             except (ValueError,TypeError): pass
+                    for r in rows:
+                        r.setdefault('uplink',uplink(r))
                     rows=sorted(rows,key=lambda r:str(r.get('created','')),reverse=True)
                     self.send(rows[:200] if self.path=='/history' else rows,filename=time.strftime('vpn-tracer-history-%Y%m%d-%H%M%S.json') if self.path=='/export' else None)
             else: self.send({'error':'Not found'},404)

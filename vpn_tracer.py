@@ -94,7 +94,50 @@ echo '=== END ==='
 """
 def diagnostic_parse(r):
     import statistics
-    sections=re.split(r'^=== ([A-Z]+) ===\s*
+    sections=re.split(r'^=== ([A-Z]+) ===[ \t]*$',r['output'],flags=re.M)
+    tests={}
+    for i in range(1,len(sections)-1,2):
+        name,body=sections[i:i+2]
+        rc=re.search(r'^=== RC:(\d+) ===',body,re.M)
+        status='unsupported' if 'UNSUPPORTED' in body else ('ok' if rc and rc[1]=='0' else 'failed' if rc else 'incomplete')
+        t={'status':status}
+        if name in ('ICMP','UDP','TCP'):
+            t['hops']=hops(body)
+            t['reached']=any(r['target'] in h['ip'].split(', ') for h in t['hops'].values())
+        if name=='PING':
+            vals=[float(x) for x in re.findall(r'time[=<]([\d.]+)\s*ms',body)]
+            loss=re.search(r'([\d.]+)%\s*packet loss',body)
+            if loss: t['loss']=float(loss[1])
+            if vals:
+                ordered=sorted(vals)
+                t.update(min=min(vals),avg=statistics.mean(vals),median=statistics.median(vals),max=max(vals),p95=ordered[max(0,(95*len(vals)+99)//100-1)],jitter=statistics.mean(abs(x-y) for x,y in zip(vals,vals[1:])) if len(vals)>1 else None)
+        if name=='TLS' and status=='ok':
+            t['status']='ok' if re.search(r'(?:Cipher is (?!\(NONE\))\S+|Ciphersuite: \S+)',body) else 'unconfirmed'
+        tests[name]=t
+    r['tests']=tests
+    r['hops']=tests.get('UDP',{}).get('hops',{})
+    return tests
+
+def topology(rows):
+    from collections import Counter
+    edges=Counter(); groups=Counter(); forwarding={}
+    for r in rows:
+        if r.get('state')=='running' or r.get('protocol')=='COMMAND': continue
+        routes={k:v.get('hops',{}) for k,v in r.get('tests',{}).items() if k in ('ICMP','UDP','TCP')} or {r['protocol']:r.get('hops',{})}
+        for proto,hs in routes.items():
+            seq=tuple(h['ip'] for _,h in sorted(hs.items(),key=lambda x:int(x[0])))
+            if not seq: continue
+            groups[(r['source'],proto,seq)]+=1
+            for x,y in zip(seq,seq[1:]):
+                if '*' not in (x,y): edges[(proto,x,y)]+=1
+        p=r.get('tests',{}).get('PING',{})
+        f=forwarding.setdefault(r['source'],{'clients':0,'rtt':[],'loss':[]})
+        f['clients']+=1
+        if 'avg' in p: f['rtt'].append(p['avg'])
+        if 'loss' in p: f['loss'].append(p['loss'])
+    return {'edges':[dict(protocol=k[0],source=k[1],target=k[2],count=v) for k,v in edges.most_common()], 'groups':[dict(source=k[0],protocol=k[1],route=k[2],count=v) for k,v in groups.most_common()], 'forwarding':forwarding}
+
+def run(c,d):
     r=dict(c,target=d['target'],protocol=d['protocol'],output='',hops={},state='running',error='')
     def publish():
         with lock: job['rows'][c['id']]=json.loads(json.dumps(r))

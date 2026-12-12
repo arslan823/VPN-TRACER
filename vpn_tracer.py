@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
+import ssl, tempfile, socket
 import argparse, base64, csv, hmac, ipaddress, json, os, re, secrets, shlex, sqlite3, subprocess, threading, time, selectors
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 p=argparse.ArgumentParser()
-p.add_argument('--bind',default='127.0.0.1')
+p.add_argument('--bind',default='0.0.0.0')
 p.add_argument('--port',type=int,default=8085)
 p.add_argument('--status',default='/var/log/openvpn/status.log')
 p.add_argument('--workers',type=int,default=20)
 p.add_argument('--trust-new-hosts',action='store_true')
 p.add_argument('--enable-commands',action='store_true')
+p.add_argument('--tls-name', action='append', default=[], help='Additional DNS name or IP for generated certificate')
 a=p.parse_args()
 os.umask(0o077)
 base=Path(__file__).resolve().parent
@@ -211,9 +213,46 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e: self.send({'error':str(e)},400)
     def log_message(self,fmt,*args):
         if 'GET /job' not in fmt%args: super().log_message(fmt,*args)
+def tls_context():
+    directory=base/'tls'
+    directory.mkdir(mode=0o700,exist_ok=True)
+    cert=directory/'cert.pem'
+    key=directory/'key.pem'
+    names={'DNS:localhost','IP:127.0.0.1'}
+    for name in [socket.gethostname(),a.bind,*a.tls_name]:
+        if name=='0.0.0.0': continue
+        try: names.add('IP:'+str(ipaddress.ip_address(name)))
+        except ValueError:
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}',name):
+                raise ValueError('Invalid TLS name')
+            names.add('DNS:'+name)
+    try:
+        for line in subprocess.check_output(['ip','-o','-4','addr','show'],text=True).splitlines():
+            m=re.search(r'\binet (\d+\.\d+\.\d+\.\d+)/',line)
+            if m: names.add('IP:'+ip(m[1]))
+    except (OSError,subprocess.CalledProcessError): pass
+    san=','.join(sorted(names))
+    manifest=directory/'names.txt'
+    valid=False
+    if cert.exists() and key.exists() and manifest.exists() and manifest.read_text()==san:
+        valid=subprocess.run(['openssl','x509','-checkend','86400','-noout','-in',str(cert)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
+    if not valid:
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            c=Path(tmp)/'cert.pem'; k=Path(tmp)/'key.pem'
+            subprocess.run(['openssl','req','-x509','-newkey','rsa:3072','-nodes','-sha256','-days','365','-subj','/CN=VPN Tracer','-addext','subjectAltName='+san,'-keyout',str(k),'-out',str(c)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            k.chmod(0o600)
+            os.replace(k,key); os.replace(c,cert)
+            manifest.write_text(san)
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(str(cert),str(key))
+    return ctx
+
 if __name__=='__main__':
+    ctx=tls_context()
     server=ThreadingHTTPServer((a.bind,a.port),Handler)
-    print(f'URL: http://{a.bind}:{a.port}\\nUsername: admin\\nPassword: {password}',flush=True)
+    server.socket=ctx.wrap_socket(server.socket,server_side=True,do_handshake_on_connect=False)
+    print(f'URL: https://{a.bind}:{a.port}\\nUsername: admin\\nPassword: {password}',flush=True)
     try: server.serve_forever()
     except KeyboardInterrupt: pass
     finally: server.server_close(); pool.shutdown(wait=True)
